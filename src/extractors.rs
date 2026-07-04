@@ -6,6 +6,24 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 
+
+pub struct RequestHeaders {
+    pub accept: Option<String>,
+    pub authorization: Option<String>,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for RequestHeaders {
+    type Error = ();
+
+    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        Outcome::Success(RequestHeaders {
+            accept: request.headers().get_one("Accept").map(str::to_string),
+            authorization: request.headers().get_one("Authorization").map(str::to_string),
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct JwtClaims {
     exp: usize,

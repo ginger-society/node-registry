@@ -12,7 +12,21 @@ use rocket::tokio::fs::File as TokioFile;
 use serde_json::Value;
 use crate::storage::{self, Manifest};
 use rocket::http::CookieJar;
+use rocket::http::Header;
+use crate::extractors::RequestHeaders;
 
+
+
+fn wants_json(accept: Option<&str>, authorization: Option<&str>) -> bool {
+    // npm/pnpm send an Authorization header on every request once a
+    // registry-scoped _authToken is configured, and their Accept header
+    // is typically application/json or the abbreviated-manifest MIME type.
+    // Browsers send neither in a way that would trip this.
+    authorization.is_some()
+        || accept
+            .map(|a| a.contains("application/json") || a.contains("vnd.npm"))
+            .unwrap_or(false)
+}
 
 pub enum PageOrRedirect<T> {
     Page(T),
@@ -144,20 +158,55 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 #[get("/<name>", rank = 10)]
-pub fn package_details(name: String, cookies: &CookieJar<'_>) -> PageOrRedirect<DetailsTemplate> {
+pub fn package_details(name: String, cookies: &CookieJar<'_>, headers: RequestHeaders) -> PageOrRedirect<DetailsOrJson> {
+    if wants_json(headers.accept.as_deref(), headers.authorization.as_deref()) {
+        return PageOrRedirect::Page(DetailsOrJson::Json(manifest_json(&name)));
+    }
+
     if let Err(redirect) = crate::auth::require_auth(cookies, &format!("/{}", name)) {
         return PageOrRedirect::Redirect(redirect);
     }
-    PageOrRedirect::Page(render_details(name))
+    PageOrRedirect::Page(DetailsOrJson::Html(render_details(name)))
 }
 
 #[get("/<scope>/<name>", rank = 5)]
-pub fn scoped_package_details(scope: String, name: String, cookies: &CookieJar<'_>) -> PageOrRedirect<DetailsTemplate> {
+pub fn scoped_package_details(scope: String, name: String, cookies: &CookieJar<'_>, headers: RequestHeaders) -> PageOrRedirect<DetailsOrJson> {
     let full_name = format!("{}/{}", scope, name);
+
+    if wants_json(headers.accept.as_deref(), headers.authorization.as_deref()) {
+        return PageOrRedirect::Page(DetailsOrJson::Json(manifest_json(&full_name)));
+    }
+
     if let Err(redirect) = crate::auth::require_auth(cookies, &format!("/{}", full_name)) {
         return PageOrRedirect::Redirect(redirect);
     }
-    PageOrRedirect::Page(render_details(full_name))
+    PageOrRedirect::Page(DetailsOrJson::Html(render_details(full_name)))
+}
+
+impl<'r> Responder<'r, 'static> for DetailsOrJson {
+    fn respond_to(self, req: &'r Request<'_>) -> response::Result<'static> {
+        match self {
+            DetailsOrJson::Html(t) => t.respond_to(req),
+            DetailsOrJson::Json(Some(v)) => {
+                let body = serde_json::to_string(&v).unwrap_or_default();
+                Response::build()
+                    .header(ContentType::JSON)
+                    .sized_body(body.len(), Cursor::new(body))
+                    .ok()
+            }
+            DetailsOrJson::Json(None) => Response::build().status(Status::NotFound).ok(),
+        }
+    }
+}
+
+fn manifest_json(name: &str) -> Option<Value> {
+    let manifest = storage::read_manifest(name)?;
+    serde_json::to_value(&manifest).ok()
+}
+
+pub enum DetailsOrJson {
+    Html(DetailsTemplate),
+    Json(Option<Value>),
 }
 
 fn render_details(name: String) -> DetailsTemplate {
