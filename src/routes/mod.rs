@@ -1,0 +1,293 @@
+use askama::Template;
+use chrono::{DateTime, Utc};
+use rocket::http::{ContentType, Status};
+use rocket::response::{self, Responder};
+use rocket::{Request, Response};
+use std::io::Cursor;
+use crate::extractors::BearerAuth;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use rocket::fs::NamedFile;
+use rocket::serde::json::Json;
+use rocket::tokio::fs::File as TokioFile;
+use serde_json::Value;
+use crate::storage::{self, Manifest};
+
+// ── List page ────────────────────────────────────────────────────────────────
+
+pub struct PackageListItem {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "index.html")]
+pub struct IndexTemplate {
+    pub packages: Vec<PackageListItem>,
+}
+
+impl<'r> Responder<'r, 'static> for IndexTemplate {
+    fn respond_to(self, _req: &'r Request<'_>) -> response::Result<'static> {
+        let html = self.render().map_err(|_| Status::InternalServerError)?;
+        Response::build().header(ContentType::HTML).sized_body(html.len(), Cursor::new(html)).ok()
+    }
+}
+
+#[get("/")]
+pub fn index() -> IndexTemplate {
+    let names = storage::list_packages();
+    let packages = names
+        .into_iter()
+        .filter_map(|name| {
+            let manifest = storage::read_manifest(&name)?;
+            let latest = manifest.dist_tags.get("latest")?;
+            let description = manifest
+                .versions
+                .get(latest)
+                .and_then(|v| v.description.clone());
+            Some(PackageListItem { name, description })
+        })
+        .collect();
+
+    IndexTemplate { packages }
+}
+
+// ── Details page ─────────────────────────────────────────────────────────────
+
+pub struct VersionRow {
+    pub version: String,
+    pub published_ago: String,
+}
+
+#[derive(Template)]
+#[template(path = "details.html")]
+pub struct DetailsTemplate {
+    pub name: String,
+    pub description: Option<String>,
+    pub latest_version: String,
+    pub published_ago: String,
+    pub readme_html: String,
+    pub versions: Vec<VersionRow>,
+    pub node_engine: Option<String>,
+    pub file_count: String,
+    pub size: String,
+    pub license: Option<String>,
+}
+
+impl<'r> Responder<'r, 'static> for DetailsTemplate {
+    fn respond_to(self, _req: &'r Request<'_>) -> response::Result<'static> {
+        let html = self.render().map_err(|_| Status::InternalServerError)?;
+        Response::build().header(ContentType::HTML).sized_body(html.len(), Cursor::new(html)).ok()
+    }
+}
+
+/// Renders a rough "X months/days ago" string from an ISO 8601 timestamp,
+/// matching the spirit of dayjs's fromNow() used in the original Verdaccio UI.
+fn time_ago(iso: &str) -> String {
+    let parsed = match DateTime::parse_from_rfc3339(iso) {
+        Ok(dt) => dt.with_timezone(&Utc),
+        Err(_) => return "unknown".to_string(),
+    };
+    let now = Utc::now();
+    let days = (now - parsed).num_days();
+
+    if days < 1 {
+        "today".to_string()
+    } else if days == 1 {
+        "1 day ago".to_string()
+    } else if days < 30 {
+        format!("{} days ago", days)
+    } else if days < 365 {
+        format!("{} months ago", days / 30)
+    } else {
+        format!("{} years ago", days / 365)
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.1} kB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{} Bytes", bytes)
+    }
+}
+
+fn render_readme(raw: &str) -> String {
+    // Basic Markdown → HTML. Swap for a real Markdown crate (e.g. `pulldown-cmark`)
+    // once you're ready — this is a minimal placeholder so the page renders
+    // something rather than raw Markdown text.
+    format!("<pre>{}</pre>", html_escape(raw))
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+#[get("/<name>", rank = 10)]
+pub fn package_details(name: String) -> Result<DetailsTemplate, Status> {
+    let manifest: Manifest = storage::read_manifest(&name).ok_or(Status::NotFound)?;
+    let latest_tag = manifest.dist_tags.get("latest").cloned().unwrap_or_default();
+    let latest = manifest.versions.get(&latest_tag).ok_or(Status::NotFound)?;
+
+    let published_ago = manifest
+        .time
+        .get(&latest_tag)
+        .map(|t| time_ago(t))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let readme_source = latest.readme.clone().or_else(|| manifest.readme.clone()).unwrap_or_default();
+    let readme_html = if readme_source.is_empty() { String::new() } else { render_readme(&readme_source) };
+
+    let mut versions: Vec<VersionRow> = manifest
+        .versions
+        .keys()
+        .map(|v| VersionRow {
+            version: v.clone(),
+            published_ago: manifest.time.get(v).map(|t| time_ago(t)).unwrap_or_default(),
+        })
+        .collect();
+    versions.sort_by(|a, b| b.version.cmp(&a.version));
+
+    let node_engine = latest
+        .engines
+        .as_ref()
+        .and_then(|e| e.get("node"))
+        .and_then(|n| n.as_str())
+        .map(str::to_string);
+
+    let file_count = latest.dist.file_count.map(|c| c.to_string()).unwrap_or_else(|| "—".to_string());
+    let size = latest.dist.unpacked_size.map(format_size).unwrap_or_else(|| "—".to_string());
+
+    Ok(DetailsTemplate {
+        name: manifest.name.clone(),
+        description: latest.description.clone(),
+        latest_version: latest.version.clone(),
+        published_ago,
+        readme_html,
+        versions,
+        node_engine,
+        file_count,
+        size,
+        license: latest.license.clone(),
+    })
+}
+
+/// Scoped packages ("@scope/name") arrive as two path segments — this route
+/// exists purely to reassemble them into the same lookup as package_details,
+/// since Rocket's <name> above only captures a single non-slash segment.
+#[get("/<scope>/<name>", rank = 5)]
+pub fn scoped_package_details(scope: String, name: String) -> Result<DetailsTemplate, Status> {
+    package_details(format!("{}/{}", scope, name))
+}
+
+
+// ── Publish ───────────────────────────────────────────────────────────────────
+
+/// Handles both "new package" (first publish, arrives with `_attachments`
+/// containing the tarball) and "new version of an existing package" (same
+/// shape, since npm always sends the full attachment on every publish — it
+/// does not do incremental version-only PUTs the way dist-tag or unpublish
+/// operations do). This mirrors publishANewVersion()/updateManifest()'s
+/// "publish" branch in storage.ts, without the uplink-conflict check since
+/// this registry has no uplinks to consult.
+#[put("/<name>", data = "<payload>", rank = 10)]
+pub async fn publish(name: String, payload: Json<Value>, _auth: BearerAuth) -> Result<Status, Status> {
+    do_publish(name, payload.into_inner())
+}
+
+#[put("/<scope>/<name>", data = "<payload>", rank = 5)]
+pub async fn scoped_publish(
+    scope: String,
+    name: String,
+    payload: Json<Value>,
+    _auth: BearerAuth,
+) -> Result<Status, Status> {
+    do_publish(format!("{}/{}", scope, name), payload.into_inner())
+}
+
+fn do_publish(name: String, payload: Value) -> Result<Status, Status> {
+    let versions_in = payload.get("versions").and_then(|v| v.as_object()).ok_or(Status::BadRequest)?;
+    if versions_in.is_empty() {
+        return Err(Status::BadRequest);
+    }
+    // npm publishes exactly one new version per request.
+    let (version_key, version_val) = versions_in.iter().next().ok_or(Status::BadRequest)?;
+
+    let mut manifest = storage::read_manifest(&name).unwrap_or_else(|| storage::Manifest {
+        name: name.clone(),
+        ..Default::default()
+    });
+
+    if manifest.versions.contains_key(version_key) {
+        return Err(Status::Conflict);
+    }
+
+    let attachments = payload.get("_attachments").and_then(|a| a.as_object());
+    let attachment = attachments.and_then(|a| a.values().next());
+
+    let mut version_info: storage::VersionInfo =
+        serde_json::from_value(version_val.clone()).map_err(|_| Status::BadRequest)?;
+
+    if let Some(att) = attachment {
+        let filename = attachments
+            .and_then(|a| a.keys().next())
+            .cloned()
+            .unwrap_or_else(|| storage::tarball_basename(&name, version_key));
+
+        let data_b64 = att.get("data").and_then(|d| d.as_str()).ok_or(Status::BadRequest)?;
+        let bytes = STANDARD.decode(data_b64).map_err(|_| Status::BadRequest)?;
+        if bytes.is_empty() {
+            return Err(Status::BadRequest);
+        }
+
+        storage::write_tarball(&name, &filename, &bytes).map_err(|_| Status::InternalServerError)?;
+
+        let (file_count, unpacked_size) = storage::compute_tarball_stats(&bytes);
+        version_info.dist.file_count = Some(file_count);
+        version_info.dist.unpacked_size = Some(unpacked_size);
+
+        let base_url = std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:4873/".to_string());
+        let base_url = if base_url.ends_with('/') { base_url } else { format!("{}/", base_url) };
+        version_info.dist.tarball = Some(format!("{}{}/-/{}", base_url, name, filename));
+    }
+
+    let now = storage::now_iso();
+    manifest.time.entry("created".to_string()).or_insert_with(|| now.clone());
+    manifest.time.insert("modified".to_string(), now.clone());
+    manifest.time.insert(version_key.clone(), now);
+
+    manifest.versions.insert(version_key.clone(), version_info);
+
+    if let Some(dist_tags) = payload.get("dist-tags").and_then(|d| d.as_object()) {
+        for (tag, v) in dist_tags {
+            if let Some(v_str) = v.as_str() {
+                manifest.dist_tags.insert(tag.clone(), v_str.to_string());
+            }
+        }
+    }
+    manifest.dist_tags.entry("latest".to_string()).or_insert_with(|| version_key.clone());
+
+    if manifest.name.is_empty() {
+        manifest.name = name.clone();
+    }
+    if manifest.readme.is_none() {
+        manifest.readme = payload.get("readme").and_then(|r| r.as_str()).map(str::to_string);
+    }
+
+    storage::write_manifest(&manifest).map_err(|_| Status::InternalServerError)?;
+
+    Ok(Status::Created)
+}
+
+// ── Download ──────────────────────────────────────────────────────────────────
+
+#[get("/<name>/-/<filename>", rank = 3)]
+pub async fn download(name: String, filename: String) -> Option<Vec<u8>> {
+    storage::read_tarball(&name, &filename)
+}
+
+#[get("/<scope>/<name>/-/<filename>", rank = 2)]
+pub async fn scoped_download(scope: String, name: String, filename: String) -> Option<Vec<u8>> {
+    storage::read_tarball(&format!("{}/{}", scope, name), &filename)
+}

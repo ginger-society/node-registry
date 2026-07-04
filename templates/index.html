@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Package Registry</title>
+</head>
+<body>
+    <h1>Packages</h1>
+    {% if packages.is_empty() %}
+        <p>No packages published yet.</p>
+    {% else %}
+        <ul>
+        {% for pkg in packages %}
+            <li>
+                <a href="/{{ pkg.name }}">{{ pkg.name }}</a>
+                {% if let Some(desc) = pkg.description %}
+                    — {{ desc }}
+                {% endif %}
+            </li>
+        {% endfor %}
+        </ul>
+    {% endif %}
+</body>
+</html>
