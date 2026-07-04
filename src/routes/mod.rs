@@ -11,6 +11,22 @@ use rocket::serde::json::Json;
 use rocket::tokio::fs::File as TokioFile;
 use serde_json::Value;
 use crate::storage::{self, Manifest};
+use rocket::http::CookieJar;
+
+
+pub enum PageOrRedirect<T> {
+    Page(T),
+    Redirect(rocket::response::Redirect),
+}
+
+impl<'r, T: Responder<'r, 'static>> Responder<'r, 'static> for PageOrRedirect<T> {
+    fn respond_to(self, req: &'r Request<'_>) -> response::Result<'static> {
+        match self {
+            PageOrRedirect::Page(t) => t.respond_to(req),
+            PageOrRedirect::Redirect(r) => r.respond_to(req),
+        }
+    }
+}
 
 // ── List page ────────────────────────────────────────────────────────────────
 
@@ -33,7 +49,11 @@ impl<'r> Responder<'r, 'static> for IndexTemplate {
 }
 
 #[get("/")]
-pub fn index() -> IndexTemplate {
+pub fn index(cookies: &CookieJar<'_>) -> PageOrRedirect<IndexTemplate> {
+    if let Err(redirect) = crate::auth::require_auth(cookies, "/") {
+        return PageOrRedirect::Redirect(redirect);
+    }
+
     let names = storage::list_packages();
     let packages = names
         .into_iter()
@@ -48,7 +68,7 @@ pub fn index() -> IndexTemplate {
         })
         .collect();
 
-    IndexTemplate { packages }
+    PageOrRedirect::Page(IndexTemplate { packages })
 }
 
 // ── Details page ─────────────────────────────────────────────────────────────
@@ -123,12 +143,33 @@ fn render_readme(raw: &str) -> String {
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
-
 #[get("/<name>", rank = 10)]
-pub fn package_details(name: String) -> Result<DetailsTemplate, Status> {
-    let manifest: Manifest = storage::read_manifest(&name).ok_or(Status::NotFound)?;
+pub fn package_details(name: String, cookies: &CookieJar<'_>) -> PageOrRedirect<DetailsTemplate> {
+    if let Err(redirect) = crate::auth::require_auth(cookies, &format!("/{}", name)) {
+        return PageOrRedirect::Redirect(redirect);
+    }
+    PageOrRedirect::Page(render_details(name))
+}
+
+#[get("/<scope>/<name>", rank = 5)]
+pub fn scoped_package_details(scope: String, name: String, cookies: &CookieJar<'_>) -> PageOrRedirect<DetailsTemplate> {
+    let full_name = format!("{}/{}", scope, name);
+    if let Err(redirect) = crate::auth::require_auth(cookies, &format!("/{}", full_name)) {
+        return PageOrRedirect::Redirect(redirect);
+    }
+    PageOrRedirect::Page(render_details(full_name))
+}
+
+fn render_details(name: String) -> DetailsTemplate {
+    let manifest = match storage::read_manifest(&name) {
+        Some(m) => m,
+        None => return not_found_details(name),
+    };
     let latest_tag = manifest.dist_tags.get("latest").cloned().unwrap_or_default();
-    let latest = manifest.versions.get(&latest_tag).ok_or(Status::NotFound)?;
+    let latest = match manifest.versions.get(&latest_tag) {
+        Some(v) => v,
+        None => return not_found_details(name),
+    };
 
     let published_ago = manifest
         .time
@@ -159,7 +200,7 @@ pub fn package_details(name: String) -> Result<DetailsTemplate, Status> {
     let file_count = latest.dist.file_count.map(|c| c.to_string()).unwrap_or_else(|| "—".to_string());
     let size = latest.dist.unpacked_size.map(format_size).unwrap_or_else(|| "—".to_string());
 
-    Ok(DetailsTemplate {
+    DetailsTemplate {
         name: manifest.name.clone(),
         description: latest.description.clone(),
         latest_version: latest.version.clone(),
@@ -170,17 +211,23 @@ pub fn package_details(name: String) -> Result<DetailsTemplate, Status> {
         file_count,
         size,
         license: latest.license.clone(),
-    })
+    }
 }
 
-/// Scoped packages ("@scope/name") arrive as two path segments — this route
-/// exists purely to reassemble them into the same lookup as package_details,
-/// since Rocket's <name> above only captures a single non-slash segment.
-#[get("/<scope>/<name>", rank = 5)]
-pub fn scoped_package_details(scope: String, name: String) -> Result<DetailsTemplate, Status> {
-    package_details(format!("{}/{}", scope, name))
+fn not_found_details(name: String) -> DetailsTemplate {
+    DetailsTemplate {
+        name,
+        description: Some("Package not found".to_string()),
+        latest_version: String::new(),
+        published_ago: String::new(),
+        readme_html: String::new(),
+        versions: vec![],
+        node_engine: None,
+        file_count: "—".to_string(),
+        size: "—".to_string(),
+        license: None,
+    }
 }
-
 
 // ── Publish ───────────────────────────────────────────────────────────────────
 

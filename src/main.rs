@@ -41,6 +41,8 @@ async fn main() {
                 routes::scoped_publish,
                 routes::download,
                 routes::scoped_download,
+                auth::handle_auth,
+                auth::logout,
             ],
         );
         // .register("/", catchers![routes::unauthorized]);
