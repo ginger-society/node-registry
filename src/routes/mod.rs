@@ -2,7 +2,7 @@ use askama::Template;
 use chrono::{DateTime, Utc};
 use rocket::http::{ContentType, Status};
 use rocket::response::{self, Responder};
-use rocket::{Request, Response};
+use rocket::{Request, Response, State};
 use std::io::Cursor;
 use crate::extractors::BearerAuth;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -11,6 +11,7 @@ use rocket::serde::json::Json;
 use rocket::tokio::fs::File as TokioFile;
 use serde_json::Value;
 use crate::storage::{self, Manifest};
+use crate::publish_rabbit::{self, PublishRabbitPoolRef};
 use rocket::http::CookieJar;
 use rocket::http::Header;
 use crate::extractors::RequestHeaders;
@@ -26,6 +27,22 @@ fn wants_json(accept: Option<&str>, authorization: Option<&str>) -> bool {
         || accept
             .map(|a| a.contains("application/json") || a.contains("vnd.npm"))
             .unwrap_or(false)
+}
+
+/// Packages approved to be mirrored out to the public npm registry, read
+/// from the same `SYNC_PACKAGES` env var the (now-retired)
+/// `public-registry-publisher push-node` CLI used, so the allowlist doesn't
+/// need to move anywhere. Re-read on every publish rather than cached at
+/// startup — this is a low-frequency path and it lets the allowlist be
+/// updated without restarting the registry server.
+fn should_sync_to_public_registry(name: &str) -> bool {
+    std::env::var("SYNC_PACKAGES")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim())
+                .any(|pkg| pkg == name)
+        })
+        .unwrap_or(false)
 }
 
 pub enum PageOrRedirect<T> {
@@ -288,8 +305,13 @@ fn not_found_details(name: String) -> DetailsTemplate {
 /// "publish" branch in storage.ts, without the uplink-conflict check since
 /// this registry has no uplinks to consult.
 #[put("/<name>", data = "<payload>", rank = 10)]
-pub async fn publish(name: String, payload: Json<Value>, _auth: BearerAuth) -> Result<Status, Status> {
-    do_publish(name, payload.into_inner())
+pub async fn publish(
+    name: String,
+    payload: Json<Value>,
+    _auth: BearerAuth,
+    rabbit_pool: &State<PublishRabbitPoolRef>,
+) -> Result<Status, Status> {
+    do_publish(name, payload.into_inner(), rabbit_pool.inner()).await
 }
 
 #[put("/<scope>/<name>", data = "<payload>", rank = 5)]
@@ -298,11 +320,12 @@ pub async fn scoped_publish(
     name: String,
     payload: Json<Value>,
     _auth: BearerAuth,
+    rabbit_pool: &State<PublishRabbitPoolRef>,
 ) -> Result<Status, Status> {
-    do_publish(format!("{}/{}", scope, name), payload.into_inner())
+    do_publish(format!("{}/{}", scope, name), payload.into_inner(), rabbit_pool.inner()).await
 }
 
-fn do_publish(name: String, payload: Value) -> Result<Status, Status> {
+async fn do_publish(name: String, payload: Value, rabbit_pool: &PublishRabbitPoolRef) -> Result<Status, Status> {
     let versions_in = payload.get("versions").and_then(|v| v.as_object()).ok_or(Status::BadRequest)?;
     if versions_in.is_empty() {
         return Err(Status::BadRequest);
@@ -325,6 +348,11 @@ fn do_publish(name: String, payload: Value) -> Result<Status, Status> {
     let mut version_info: storage::VersionInfo =
         serde_json::from_value(version_val.clone()).map_err(|_| Status::BadRequest)?;
 
+    // Track the tarball filename regardless of whether this publish carries
+    // an attachment, so the post-write queue event below always has
+    // something to point the push consumer at.
+    let mut tarball_filename: Option<String> = None;
+
     if let Some(att) = attachment {
         let filename = attachments
             .and_then(|a| a.keys().next())
@@ -346,6 +374,8 @@ fn do_publish(name: String, payload: Value) -> Result<Status, Status> {
         let base_url = std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:4873/".to_string());
         let base_url = if base_url.ends_with('/') { base_url } else { format!("{}/", base_url) };
         version_info.dist.tarball = Some(format!("{}{}/-/{}", base_url, name, filename));
+
+        tarball_filename = Some(filename);
     }
 
     let now = storage::now_iso();
@@ -372,6 +402,25 @@ fn do_publish(name: String, payload: Value) -> Result<Status, Status> {
     }
 
     storage::write_manifest(&manifest).map_err(|_| Status::InternalServerError)?;
+
+    // Fire the "ready to push" event only once the manifest + tarball are
+    // safely on disk, and only for packages on the sync allowlist — same
+    // gating the retired CLI's SYNC_PACKAGES env var provided. This is
+    // fire-and-forget: a broker/consumer outage delays the mirror to npmjs,
+    // it doesn't fail this publish request.
+    if should_sync_to_public_registry(&name) {
+        let filename = tarball_filename.unwrap_or_else(|| storage::tarball_basename(&name, version_key));
+        let message_body = serde_json::json!({
+            "event": "npm_package_published",
+            "package": name,
+            "version": version_key,
+            "tarball_filename": filename,
+        })
+        .to_string();
+
+        let routing_key = format!("npm.publish.{}", name.replace('/', "."));
+        publish_rabbit::publish_npm_ready_event(rabbit_pool, &routing_key, &message_body).await;
+    }
 
     Ok(Status::Created)
 }
