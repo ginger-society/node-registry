@@ -32,7 +32,7 @@ struct JwtClaims {
 }
 
 fn validate_jwt(token: &str) -> bool {
-    let secret = match env::var("JWT_SECRET_KEY") {
+    let secret = match env::var("JWT_SECRET") {
         Ok(s) => s,
         Err(_) => return false,
     };
