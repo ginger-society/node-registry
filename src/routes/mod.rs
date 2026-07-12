@@ -365,7 +365,10 @@ async fn do_publish(name: String, payload: Value, rabbit_pool: &PublishRabbitPoo
             return Err(Status::BadRequest);
         }
 
-        storage::write_tarball(&name, &filename, &bytes).map_err(|_| Status::InternalServerError)?;
+        storage::write_tarball(&name, &filename, &bytes).map_err(|e| {
+            eprintln!("write_tarball failed for {}/{}: {:?}", name, filename, e);
+            Status::InternalServerError
+        })?;
 
         let (file_count, unpacked_size) = storage::compute_tarball_stats(&bytes);
         version_info.dist.file_count = Some(file_count);
@@ -401,7 +404,10 @@ async fn do_publish(name: String, payload: Value, rabbit_pool: &PublishRabbitPoo
         manifest.readme = payload.get("readme").and_then(|r| r.as_str()).map(str::to_string);
     }
 
-    storage::write_manifest(&manifest).map_err(|_| Status::InternalServerError)?;
+    storage::write_tarball(&name, &filename, &bytes).map_err(|e| {
+        eprintln!("write_tarball failed for {}/{}: {:?}", name, filename, e);
+        Status::InternalServerError
+    })?;
 
     // Fire the "ready to push" event only once the manifest + tarball are
     // safely on disk, and only for packages on the sync allowlist — same
