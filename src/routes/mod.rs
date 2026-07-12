@@ -359,6 +359,11 @@ async fn do_publish(name: String, payload: Value, rabbit_pool: &PublishRabbitPoo
             .cloned()
             .unwrap_or_else(|| storage::tarball_basename(&name, version_key));
 
+        // npm includes the scope in the attachment filename too (e.g.
+        // "@ginger-society/ginger-book-4.9.1.tgz") — strip it since `name`
+        // (used as the parent dir) already contains the scope.
+        let filename = filename.rsplit('/').next().unwrap_or(&filename).to_string();
+
         let data_b64 = att.get("data").and_then(|d| d.as_str()).ok_or(Status::BadRequest)?;
         let bytes = STANDARD.decode(data_b64).map_err(|_| Status::BadRequest)?;
         if bytes.is_empty() {
