@@ -157,11 +157,9 @@ pub fn compute_tarball_stats(bytes: &[u8]) -> (u64, u64) {
 }
 
 pub fn write_tarball(name: &str, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let path = storage_root().join(name).join(filename);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, bytes)
+    let dir = package_dir(name);
+    fs::create_dir_all(&dir)?;
+    fs::write(tarball_path(name, filename), bytes)
 }
 
 pub fn read_tarball(name: &str, filename: &str) -> Option<Vec<u8>> {
