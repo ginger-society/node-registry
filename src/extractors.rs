@@ -32,10 +32,7 @@ struct JwtClaims {
 }
 
 fn validate_jwt(token: &str) -> bool {
-    let secret = match env::var("JWT_SECRET") {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
+    let secret = env::var("JWT_SECRET").expect("JWT_SECRET must be set");
     let mut v = Validation::new(Algorithm::HS256);
     v.validate_exp = true;
     decode::<JwtClaims>(token, &DecodingKey::from_secret(secret.as_bytes()), &v).is_ok()

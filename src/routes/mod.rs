@@ -404,8 +404,8 @@ async fn do_publish(name: String, payload: Value, rabbit_pool: &PublishRabbitPoo
         manifest.readme = payload.get("readme").and_then(|r| r.as_str()).map(str::to_string);
     }
 
-    storage::write_tarball(&name, &filename, &bytes).map_err(|e| {
-        eprintln!("write_tarball failed for {}/{}: {:?}", name, filename, e);
+    storage::write_manifest(&manifest).map_err(|e| {
+        eprintln!("write_manifest failed for {}: {:?}", manifest.name, e);
         Status::InternalServerError
     })?;
 
